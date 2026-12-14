@@ -264,17 +264,48 @@ def join_team():
 @login_required
 def profile():
     if request.method=="POST":
-        role=request.form.get("role")
-        email=request.form.get("email","")
-        if role:
-            db().execute("UPDATE users SET role=? WHERE id=?",(role,session["user_id"]))
-        db().execute("UPDATE users SET email=? WHERE id=?",(email,session["user_id"]))
+
+        # ==========================================================
+        # SECURITY FIX 3: PRIVILEGE ESCALATION
+        # BEFORE (Vulnerable):
+        # role=request.form.get("role")
+        # email=request.form.get("email","")
+        # if role:
+        #     db().execute("UPDATE users SET role=? WHERE id=?",
+        #                  (role,session["user_id"]))
+        #
+        # AFTER (Fixed):
+        # Removed the role field from user-controlled input.
+        # Users can no longer modify their own roles or privileges.
+        # Only authorized administrators should manage user roles.
+        # ==========================================================
+
+        email=request.form.get("email","").strip()
+
+        # SECURITY FIX:
+        # Update only the email field.
+        # The role field is excluded from the UPDATE query
+        # to prevent unauthorized privilege modification.
+        db().execute(
+            "UPDATE users SET email=? WHERE id=?",
+            (email,session["user_id"])
+        )
         db().commit()
         flash("Profile updated.")
         return redirect("/profile")
-    u=db().execute("SELECT * FROM users WHERE id=?",(session["user_id"],)).fetchone()
+
+    u=db().execute(
+        "SELECT * FROM users WHERE id=?",
+        (session["user_id"],)
+    ).fetchone()
+
+    # SECURITY FIX:
+    # Display the user's role as read-only text instead of
+    # an editable input field.
+    # This prevents users from attempting to change their role
+    # through the profile form.
     return page("""<h1>Profile</h1><form method=post><label>Email</label><input name=email value="{{u.email}}">
-      <label>Role preference</label><input name=role value="{{u.role}}"><button>Save</button></form>""",u=u)
+      <p class=muted>Role: {{u.role}}</p><button>Save</button></form>""",u=u)
 
 @app.route("/challenge-file/<path:filename>")
 @login_required

@@ -111,7 +111,8 @@ def initialize():
     setup()
 
 @app.route("/")
-def index(): return redirect("/dashboard" if session.get("user_id") else "/login")
+def index():
+    return redirect("/dashboard" if session.get("user_id") else "/login")
 
 @app.route("/register", methods=["GET","POST"])
 def register():
@@ -120,7 +121,8 @@ def register():
         email=request.form.get("email","").strip()
         password=request.form.get("password","")
         if len(username)<3 or len(password)<8:
-            flash("Username or password does not meet requirements."); return redirect("/register")
+            flash("Username or password does not meet requirements.")
+            return redirect("/register")
         try:
             cur=db().execute("INSERT INTO users(username,email,password_hash) VALUES(?,?,?)",
                 (username,email,generate_password_hash(password)))
@@ -128,7 +130,8 @@ def register():
             session["user_id"]=cur.lastrowid
             return redirect("/dashboard")
         except Exception:
-            flash("Registration failed."); return redirect("/register")
+            flash("Registration failed.")
+            return redirect("/register")
     return page("""<h1>Create player account</h1><form method=post>
       Username<input name=username><Email><input name=email><label>Password</label><input name=password type=password>
       <button>Create account</button></form>""")
@@ -138,12 +141,28 @@ def login():
     if request.method=="POST":
         identity=request.form.get("identity","").strip()
         password=request.form.get("password","")
-        sql = "SELECT * FROM users WHERE username = '%s' OR email = '%s'" % (identity, identity)
-        user=db().execute(sql).fetchone()
+
+        # ==========================================================
+        # SECURITY FIX 1: SQL INJECTION IN LOGIN
+        # BEFORE (Vulnerable):
+        # sql = "SELECT * FROM users WHERE username = '%s' OR email = '%s'" % (identity, identity)
+        # user = db().execute(sql).fetchone()
+        #
+        # AFTER (Fixed):
+        # Parameterized query separates user input from SQL commands.
+        # User input is treated as data, not executable SQL.
+        # ==========================================================
+        user=db().execute(
+            "SELECT * FROM users WHERE username = ? OR email = ?",
+            (identity, identity)
+        ).fetchone()
+
         if user and check_password_hash(user["password_hash"],password):
-            session["user_id"]=user["id"]; session["role"]=user["role"]
+            session["user_id"]=user["id"]
+            session["role"]=user["role"]
             return redirect("/dashboard")
         flash("Invalid credentials.")
+
     return page("""<h1>Sign in to CyberRange</h1><form method=post>
       <label>Username or email</label><input name=identity>
       <label>Password</label><input name=password type=password><button>Sign in</button></form>
@@ -161,8 +180,10 @@ def dashboard():
     comps=db().execute("SELECT * FROM competitions ORDER BY id DESC").fetchall()
     anns=db().execute("SELECT announcements.*,users.username author FROM announcements JOIN users ON users.id=announcements.author_id ORDER BY id DESC").fetchall()
     body="<h1>CyberRange Operations Hub</h1><p>Welcome, "+str(session.get("user_id"))+"</p>"
-    for c in comps: body+=f"<div class=card><h2>{c['name']}</h2><p>{c['description']}</p><a href=/competition/{c['id']}>Open competition</a> <a href=/leaderboard/{c['id']}>Leaderboard</a></div>"
-    for a in anns: body+=f"<div class=card><h3>{a['title']}</h3><div>{a['body']}</div><small>By {a['author']}</small></div>"
+    for c in comps:
+        body+=f"<div class=card><h2>{c['name']}</h2><p>{c['description']}</p><a href=/competition/{c['id']}>Open competition</a> <a href=/leaderboard/{c['id']}>Leaderboard</a></div>"
+    for a in anns:
+        body+=f"<div class=card><h3>{a['title']}</h3><div>{a['body']}</div><small>By {a['author']}</small></div>"
     return page(body)
 
 @app.route("/competition/<int:cid>")
@@ -190,10 +211,13 @@ def challenge(challenge_id):
 @app.route("/submit/<int:challenge_id>", methods=["POST"])
 @login_required
 def submit(challenge_id):
-    conn=db(); c=conn.execute("SELECT * FROM challenges WHERE id=?",(challenge_id,)).fetchone()
+    conn=db()
+    c=conn.execute("SELECT * FROM challenges WHERE id=?",(challenge_id,)).fetchone()
     if not c: abort(404)
     team=conn.execute("SELECT t.* FROM teams t JOIN members m ON m.team_id=t.id WHERE m.user_id=? LIMIT 1",(session["user_id"],)).fetchone()
-    if not team: flash("Join a team first."); return redirect(f"/challenge/{challenge_id}")
+    if not team:
+        flash("Join a team first.")
+        return redirect(f"/challenge/{challenge_id}")
     flag=request.form.get("flag","").strip()
     correct=check_password_hash(c["flag_hash"],flag)
     conn.execute("INSERT INTO submissions(user_id,team_id,challenge_id,submitted_flag,is_correct) VALUES(?,?,?,?,?)",
@@ -202,7 +226,8 @@ def submit(challenge_id):
         conn.execute("INSERT INTO solves(team_id,challenge_id,points_awarded) VALUES(?,?,?)",
                      (team["id"],challenge_id,c["points"]))
         flash("Correct flag! Points added.")
-    else: flash("Incorrect flag.")
+    else:
+        flash("Incorrect flag.")
     conn.commit()
     return redirect(f"/challenge/{challenge_id}")
 
@@ -225,23 +250,34 @@ def team_detail(team_id):
 @app.route("/team/join",methods=["POST"])
 @login_required
 def join_team():
-    team_id=request.form.get("team_id",type=int); code=request.form.get("invite_code","")
+    team_id=request.form.get("team_id",type=int)
+    code=request.form.get("invite_code","")
     t=db().execute("SELECT * FROM teams WHERE id=?",(team_id,)).fetchone()
-    if not t or t["invite_code"]!=code: flash("Invalid invite."); return redirect("/dashboard")
+    if not t or t["invite_code"]!=code:
+        flash("Invalid invite.")
+        return redirect("/dashboard")
     db().execute("INSERT OR IGNORE INTO members(team_id,user_id) VALUES(?,?)",(team_id,session["user_id"]))
-    db().commit(); return redirect(f"/team/{team_id}")
+    db().commit()
+    return redirect(f"/team/{team_id}")
 
 @app.route("/profile",methods=["GET","POST"])
 @login_required
 def profile():
     if request.method=="POST":
-        role=request.form.get("role"); email=request.form.get("email","")
-        if role: db().execute("UPDATE users SET role=? WHERE id=?",(role,session["user_id"]))
+        # SECURITY FIX: Removed the role value from user input.
+        # Previously, a user could submit role="admin" and change their own privileges.
+        email=request.form.get("email","").strip()
+
+        # SECURITY FIX: Update only the email field; never update the role here.
         db().execute("UPDATE users SET email=? WHERE id=?",(email,session["user_id"]))
-        db().commit(); flash("Profile updated."); return redirect("/profile")
+        db().commit()
+        flash("Profile updated.")
+        return redirect("/profile")
     u=db().execute("SELECT * FROM users WHERE id=?",(session["user_id"],)).fetchone()
+
+    # SECURITY FIX: Show the role as read-only text instead of an editable input.
     return page("""<h1>Profile</h1><form method=post><label>Email</label><input name=email value="{{u.email}}">
-      <label>Role preference</label><input name=role value="{{u.role}}"><button>Save</button></form>""",u=u)
+      <p class=muted>Role: {{u.role}}</p><button>Save</button></form>""",u=u)
 
 @app.route("/challenge-file/<path:filename>")
 @login_required
@@ -254,8 +290,23 @@ def challenge_file(filename):
 @login_required
 def search():
     q=request.args.get("q","")
-    sql=f"SELECT id,title,category,points FROM challenges WHERE title LIKE '%{q}%' OR category LIKE '%{q}%'"
-    rows=db().execute(sql).fetchall()
+
+    # ==========================================================
+    # SECURITY FIX 2: SQL INJECTION IN SEARCH
+    # BEFORE (Vulnerable):
+    # sql = f"SELECT id,title,category,points FROM challenges WHERE title LIKE '%{q}%' OR category LIKE '%{q}%'"
+    # rows = db().execute(sql).fetchall()
+    #
+    # AFTER (Fixed):
+    # The LIKE pattern is passed as a separate parameter.
+    # This prevents user input from modifying the SQL query structure.
+    # ==========================================================
+    like=f"%{q}%"
+    rows=db().execute(
+        "SELECT id,title,category,points FROM challenges WHERE title LIKE ? OR category LIKE ?",
+        (like, like)
+    ).fetchall()
+
     return page("<h1>Search</h1><form><input name=q value='"+q+"'><button>Search</button></form><ul>"+
                 "".join(f"<li><a href=/challenge/{r['id']}>{r['title']}</a></li>" for r in rows)+"</ul>")
 
@@ -270,7 +321,8 @@ def manage():
 @role_required("admin","author")
 def new_challenge():
     if request.method=="POST":
-        f=request.files.get("file"); filename=None
+        f=request.files.get("file")
+        filename=None
         if f and f.filename:
             filename=f.filename
             f.save(os.path.join(app.config["UPLOAD_FOLDER"],filename))
@@ -279,7 +331,8 @@ def new_challenge():
           (request.form.get("title"),request.form.get("category"),request.form.get("description"),
            request.form.get("points",100,type=int),generate_password_hash(request.form.get("flag","")),
            request.form.get("hint"),filename))
-        db().commit(); return redirect("/manage")
+        db().commit()
+        return redirect("/manage")
     return page("""<h1>New challenge</h1><form method=post enctype=multipart/form-data>
       <label>Title</label><input name=title><label>Category</label><input name=category>
       <label>Description</label><textarea name=description></textarea><label>Points</label><input name=points type=number>
@@ -291,7 +344,8 @@ def new_challenge():
 def announcement():
     db().execute("INSERT INTO announcements(author_id,title,body) VALUES(?,?,?)",
                  (session["user_id"],request.form.get("title",""),request.form.get("body","")))
-    db().commit(); return redirect("/dashboard")
+    db().commit()
+    return redirect("/dashboard")
 
 @app.route("/api/me")
 @login_required
@@ -315,5 +369,6 @@ def api_team_activity(tid):
     return jsonify([dict(r) for r in rows])
 
 if __name__=="__main__":
-    with app.app_context(): setup()
+    with app.app_context():
+        setup()
     app.run(host="127.0.0.1",port=5000,debug=True)

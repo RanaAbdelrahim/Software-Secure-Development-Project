@@ -1,0 +1,94 @@
+name: Security review (advisory)
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+concurrency:
+  group: security-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout trusted agent (base commit)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: trusted
+          persist-credentials: false
+
+      - name: Checkout PR head (scanned as data, never executed)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: pr
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install scanners
+        run: pip install -r trusted/requirements-security.txt
+
+      - name: Run security review agent
+        working-directory: trusted
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          GH_REPO: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python -m security_agent.main review \
+            --repo "$GITHUB_WORKSPACE/pr" \
+            --base "$BASE_SHA" --head "$HEAD_SHA" \
+            --pr-number "$PR_NUMBER" --pr-title "$PR_TITLE" --github-repo "$GH_REPO" \
+            --output-dir "$GITHUB_WORKSPACE/security_reports" \
+            --fail-on none
+
+      - name: Publish job summary
+        if: always()
+        run: |
+          if [ -f security_reports/report.md ]; then head -c 60000 security_reports/report.md >> "$GITHUB_STEP_SUMMARY"; \
+          else echo "Security review did not produce a report." >> "$GITHUB_STEP_SUMMARY"; fi
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-reports
+          path: security_reports/
+          if-no-files-found: warn
+
+      - name: Comment on PR (same-repo PRs only)
+        if: always() && github.event.pull_request.head.repo.full_name == github.repository
+        continue-on-error: true
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const path = 'security_reports/report.md';
+            if (!fs.existsSync(path)) { return; }
+            const marker = '<!-- cyberrange-security-agent -->';
+            let body = fs.readFileSync(path, 'utf8');
+            if (body.length > 60000) { body = body.slice(0, 60000) + '\n\n_(truncated - see the uploaded artifact)_'; }
+            body = marker + '\n' + body + '\n\n_Advisory output. A human reviewer must confirm every finding._';
+            const { owner, repo } = context.repo;
+            const issue_number = context.payload.pull_request.number;
+            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number });
+            const existing = comments.find(c => c.body && c.body.startsWith(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            }

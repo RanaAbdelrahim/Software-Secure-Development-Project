@@ -1,0 +1,110 @@
+rules:
+  - id: cyberrange.sql-string-building
+    languages: [python]
+    severity: ERROR
+    message: SQL statement is built with string formatting/concatenation instead of bound parameters.
+    metadata: {cwe: ["CWE-89: SQL Injection"], confidence: HIGH}
+    pattern-either:
+      - pattern: $DB.execute(f"...", ...)
+      - pattern: $DB.execute("..." % ..., ...)
+      - pattern: $DB.execute("...".format(...), ...)
+      - pattern: $DB.execute($A + $B, ...)
+      - pattern: $DB.executescript(f"...")
+  - id: cyberrange.render-template-string-dynamic
+    languages: [python]
+    severity: WARNING
+    message: render_template_string() is called with a non-literal template. If any user data reaches the template source this is XSS / server-side template injection.
+    metadata: {cwe: ["CWE-1336: Template Injection", "CWE-79: XSS"], confidence: MEDIUM}
+    patterns:
+      - pattern: render_template_string($T, ...)
+      - pattern-not: render_template_string("...", ...)
+  - id: cyberrange.markup-dynamic
+    languages: [python]
+    severity: WARNING
+    message: Markup() on a non-literal value disables output escaping (XSS if the value contains user data).
+    metadata: {cwe: ["CWE-79: XSS"], confidence: MEDIUM}
+    patterns:
+      - pattern: Markup($X)
+      - pattern-not: Markup("...")
+  - id: cyberrange.flask-debug-true
+    languages: [python]
+    severity: ERROR
+    message: Flask app runs with debug=True. The Werkzeug debugger allows remote code execution if exposed.
+    metadata: {cwe: ["CWE-489: Active Debug Code"], confidence: HIGH}
+    pattern: $APP.run(..., debug=True, ...)
+  - id: cyberrange.upload-unsanitised-filename
+    languages: [python]
+    severity: ERROR
+    message: Uploaded file is saved using a client-controlled filename (path traversal / overwrite).
+    metadata: {cwe: ["CWE-22: Path Traversal"], confidence: HIGH}
+    pattern-either:
+      - pattern: $F.save(os.path.join($DIR, $X.filename))
+      - pattern: $F.save($DIR + $X.filename)
+  - id: cyberrange.send-file-dynamic-path
+    languages: [python]
+    severity: WARNING
+    message: send_file() with a non-literal path. Make sure the path cannot be influenced to leave the intended directory (prefer send_from_directory).
+    metadata: {cwe: ["CWE-22: Path Traversal"], confidence: MEDIUM}
+    patterns:
+      - pattern: send_file($P, ...)
+      - pattern-not: send_file("...", ...)
+  - id: cyberrange.route-without-auth-decorator
+    languages: [python]
+    severity: WARNING
+    message: Route handler has neither @login_required nor @role_required. Confirm that this endpoint is meant to be public.
+    metadata: {cwe: ["CWE-306: Missing Authentication for Critical Function"], confidence: LOW}
+    patterns:
+      - pattern: |
+          @$APP.route(...)
+          def $F(...):
+              ...
+      - pattern-not: |
+          @$APP.route(...)
+          @login_required
+          def $F(...):
+              ...
+      - pattern-not: |
+          @$APP.route(...)
+          @role_required(...)
+          def $F(...):
+              ...
+  - id: cyberrange.tainted-sql
+    languages: [python]
+    mode: taint
+    severity: ERROR
+    message: Request data flows into a SQL statement that is built as a string (SQL injection). Use bound parameters.
+    metadata: {cwe: ["CWE-89: SQL Injection"], confidence: HIGH}
+    pattern-sources:
+      - pattern: request.form.get(...)
+      - pattern: request.args.get(...)
+      - pattern: request.values.get(...)
+      - pattern: request.json
+    pattern-sanitizers:
+      - pattern: int(...)
+    pattern-sinks:
+      - patterns:
+          - pattern: $DB.execute($SQL, ...)
+          - focus-metavariable: $SQL
+          - pattern-not: $DB.execute("...", ...)
+  - id: cyberrange.tainted-file-path
+    languages: [python]
+    mode: taint
+    severity: ERROR
+    message: Client-controlled value (route parameter or uploaded filename) reaches a filesystem sink without sanitisation (path traversal).
+    metadata: {cwe: ["CWE-22: Path Traversal"], confidence: HIGH}
+    pattern-sources:
+      - patterns:
+          - pattern: $ARG
+          - pattern-inside: |
+              @$APP.route(...)
+              def $F(..., $ARG, ...):
+                  ...
+          - focus-metavariable: $ARG
+      - pattern: request.files.get(...)
+    pattern-sanitizers:
+      - pattern: secure_filename(...)
+      - pattern: int(...)
+    pattern-sinks:
+      - pattern: send_file(...)
+      - pattern: $F.save(...)
+      - pattern: open(...)

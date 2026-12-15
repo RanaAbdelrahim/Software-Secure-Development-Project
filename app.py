@@ -126,6 +126,35 @@ def role_required(*roles):
         return wrapper
     return deco
 
+# ==========================================================
+# [F-005] FIXED: BROKEN ACCESS CONTROL ON UNPUBLISHED CHALLENGES (helpers)
+# BEFORE (Vulnerable):
+# Challenges were fetched directly by id with no is_published check:
+#     c=db().execute("SELECT * FROM challenges WHERE id=?",(challenge_id,)).fetchone()
+#     if not c: abort(404)
+# Any logged-in player could open, submit flags to, or read through
+# the API the unpublished (hidden) challenges just by guessing the id.
+#
+# AFTER (Fixed):
+# New helpers were added: current_role() / is_staff() identify
+# admin/author users, and visible_challenge() returns 404 for an
+# unpublished challenge unless the user is staff. All routes that
+# fetch a challenge now go through visible_challenge().
+# No new imports were needed (abort is already imported).
+# ==========================================================
+def current_role():
+    row=db().execute("SELECT role FROM users WHERE id=?",(session.get("user_id"),)).fetchone()
+    return row["role"] if row else None
+
+def is_staff():
+    return current_role() in ("admin","author")
+
+def visible_challenge(challenge_id):
+    c=db().execute("SELECT * FROM challenges WHERE id=?",(challenge_id,)).fetchone()
+    if not c or (not c["is_published"] and not is_staff()):
+        abort(404)
+    return c
+
 @app.before_request
 def initialize():
     setup()
@@ -227,7 +256,19 @@ def dashboard():
 def competition(cid):
     comp=db().execute("SELECT * FROM competitions WHERE id=?",(cid,)).fetchone()
     if not comp: abort(404)
-    rows=db().execute("SELECT * FROM challenges WHERE competition_id=?",(cid,)).fetchall()
+
+    # ==========================================================
+    # [F-005] FIXED: UNPUBLISHED CHALLENGES LISTED TO PLAYERS
+    # BEFORE (Vulnerable):
+    # rows=db().execute("SELECT * FROM challenges WHERE competition_id=?",(cid,)).fetchall()
+    # Hidden challenges were shown to every player in the list.
+    #
+    # AFTER (Fixed):
+    # The query adds (is_published=1 OR ?) where ? is is_staff().
+    # Players only see published challenges; staff see all of them.
+    # ==========================================================
+    rows=db().execute("SELECT * FROM challenges WHERE competition_id=? AND (is_published=1 OR ?)",
+                      (cid, int(is_staff()))).fetchall()
 
     # ==========================================================
     # [F-004] FIXED: XSS IN COMPETITION PAGE
@@ -248,8 +289,17 @@ def competition(cid):
 @app.route("/challenge/<int:challenge_id>")
 @login_required
 def challenge(challenge_id):
-    c=db().execute("SELECT * FROM challenges WHERE id=?",(challenge_id,)).fetchone()
-    if not c: abort(404)
+    # ==========================================================
+    # [F-005] FIXED: DIRECT ACCESS TO UNPUBLISHED CHALLENGE PAGE
+    # BEFORE (Vulnerable):
+    # c=db().execute("SELECT * FROM challenges WHERE id=?",(challenge_id,)).fetchone()
+    # if not c: abort(404)
+    #
+    # AFTER (Fixed):
+    # visible_challenge() returns 404 if the challenge is unpublished
+    # and the user is not an admin/author.
+    # ==========================================================
+    c=visible_challenge(challenge_id)
 
     # ==========================================================
     # [F-004] FIXED: STORED XSS IN CHALLENGE DESCRIPTION
@@ -272,8 +322,19 @@ def challenge(challenge_id):
 @login_required
 def submit(challenge_id):
     conn=db()
-    c=conn.execute("SELECT * FROM challenges WHERE id=?",(challenge_id,)).fetchone()
-    if not c: abort(404)
+
+    # ==========================================================
+    # [F-005] FIXED: FLAG SUBMISSION TO UNPUBLISHED CHALLENGES
+    # BEFORE (Vulnerable):
+    # c=conn.execute("SELECT * FROM challenges WHERE id=?",(challenge_id,)).fetchone()
+    # if not c: abort(404)
+    # Players could submit flags (and earn points) for hidden challenges.
+    #
+    # AFTER (Fixed):
+    # The challenge is loaded through visible_challenge(), so hidden
+    # challenges return 404 for non-staff users.
+    # ==========================================================
+    c=visible_challenge(challenge_id)
     team=conn.execute("SELECT t.* FROM teams t JOIN members m ON m.team_id=t.id WHERE m.user_id=? LIMIT 1",(session["user_id"],)).fetchone()
     if not team:
         flash("Join a team first.")
@@ -426,9 +487,20 @@ def search():
     # This prevents user input from modifying the SQL query structure.
     # ==========================================================
     like=f"%{q}%"
+
+    # ==========================================================
+    # [F-005] FIXED: SEARCH LEAKING UNPUBLISHED CHALLENGES
+    # BEFORE (Vulnerable):
+    # "SELECT id,title,category,points FROM challenges WHERE title LIKE ? OR category LIKE ?"
+    # Search results included hidden challenges (titles, categories, points).
+    #
+    # AFTER (Fixed):
+    # The query adds AND (is_published=1 OR ?) where ? is is_staff(),
+    # so only staff can find unpublished challenges through search.
+    # ==========================================================
     rows=db().execute(
-        "SELECT id,title,category,points FROM challenges WHERE title LIKE ? OR category LIKE ?",
-        (like, like)
+        "SELECT id,title,category,points FROM challenges WHERE (title LIKE ? OR category LIKE ?) AND (is_published=1 OR ?)",
+        (like, like, int(is_staff()))
     ).fetchall()
 
     # ==========================================================
@@ -514,9 +586,23 @@ def api_me():
 @app.route("/api/challenge/<int:cid>")
 @login_required
 def api_challenge(cid):
-    c=db().execute("SELECT * FROM challenges WHERE id=?",(cid,)).fetchone()
-    if not c: abort(404)
-    return jsonify(dict(c))
+    # ==========================================================
+    # [F-005] FIXED: API EXPOSING UNPUBLISHED CHALLENGES AND FLAG HASH
+    # BEFORE (Vulnerable):
+    # c=db().execute("SELECT * FROM challenges WHERE id=?",(cid,)).fetchone()
+    # if not c: abort(404)
+    # return jsonify(dict(c))
+    # The API returned every column (including flag_hash) for any
+    # challenge id, even unpublished ones.
+    #
+    # AFTER (Fixed):
+    # The challenge is loaded through visible_challenge() (404 for
+    # hidden challenges), and only a whitelist of safe fields is
+    # returned, so flag_hash is never exposed.
+    # ==========================================================
+    c=visible_challenge(cid)
+    public=("id","competition_id","title","category","description","points","hint","file_name","is_published")
+    return jsonify({k: c[k] for k in public})
 
 @app.route("/api/team/<int:tid>/activity")
 @login_required

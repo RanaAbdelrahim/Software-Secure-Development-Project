@@ -1,7 +1,10 @@
 # [F-006] FIXED: hmac and secrets imported (CSRF fix) -
 # secrets generates the random CSRF token, and hmac.compare_digest
 # compares tokens in constant time.
-import hmac, os, secrets, sqlite3
+# [F-008] FIXED: threading and time imported (Rate Limiting fix) -
+# time.monotonic() measures the request window, and threading.Lock
+# keeps the in-memory hit counter safe across concurrent requests.
+import hmac, os, secrets, sqlite3, threading, time
 from functools import wraps
 # [F-003] FIXED: send_file replaced by send_from_directory, and secure_filename imported (Path Traversal fix)
 from flask import Flask, g, request, session, redirect, url_for, flash, jsonify, abort, send_from_directory, render_template_string, current_app
@@ -146,6 +149,40 @@ def role_required(*roles):
     return deco
 
 # ==========================================================
+# [F-008] FIXED: MISSING RATE LIMITING (helpers)
+# BEFORE (Vulnerable):
+# No limit existed on /login or /submit/<id>, so an attacker could
+# send unlimited password guesses (brute force / credential
+# stuffing) and unlimited flag guesses against any challenge.
+#
+# AFTER (Fixed):
+# A small in-memory sliding-window rate limiter was added.
+# RATE_LIMITS defines (max_requests, window_in_seconds) per bucket:
+# "flag" = 10 attempts per 60 s, "login" = 10 attempts per 300 s.
+# rate_limit_exceeded(bucket, key) drops hits older than the window,
+# returns True when the limit is reached, otherwise records the hit
+# and returns False. A threading.Lock protects the shared dict, and
+# reset_rate_limits() clears it (useful for tests).
+# New imports: threading and time.
+# ==========================================================
+RATE_LIMITS={"flag":(10,60),"login":(10,300)}
+_rate_hits={}
+_rate_lock=threading.Lock()
+
+def reset_rate_limits():
+    with _rate_lock: _rate_hits.clear()
+
+def rate_limit_exceeded(bucket, key):
+    limit,window=RATE_LIMITS[bucket]; now=time.monotonic()
+    with _rate_lock:
+        hits=[t for t in _rate_hits.get((bucket,key),[]) if now-t<window]
+        if len(hits)>=limit:
+            _rate_hits[(bucket,key)]=hits
+            return True
+        hits.append(now); _rate_hits[(bucket,key)]=hits
+        return False
+
+# ==========================================================
 # [F-005] FIXED: BROKEN ACCESS CONTROL ON UNPUBLISHED CHALLENGES (helpers)
 # BEFORE (Vulnerable):
 # Challenges were fetched directly by id with no is_published check:
@@ -253,6 +290,21 @@ def login():
     if request.method=="POST":
         identity=request.form.get("identity","").strip()
         password=request.form.get("password","")
+
+        # ==========================================================
+        # [F-008] FIXED: MISSING RATE LIMITING ON LOGIN
+        # BEFORE (Vulnerable):
+        # There was no limit on login attempts, so an attacker could
+        # brute-force passwords for any account without being slowed down.
+        #
+        # AFTER (Fixed):
+        # Each (client IP, identity) pair is limited to 10 attempts per
+        # 300 seconds through rate_limit_exceeded("login", ...). When the
+        # limit is reached the request is rejected with HTTP 429
+        # (Too Many Requests) before the database is even queried.
+        # ==========================================================
+        if rate_limit_exceeded("login",(request.remote_addr,identity.lower())):
+            abort(429)
 
         # ==========================================================
         # SECURITY FIX 1: SQL INJECTION IN LOGIN
@@ -391,6 +443,22 @@ def challenge(challenge_id):
 @app.route("/submit/<int:challenge_id>", methods=["POST"])
 @login_required
 def submit(challenge_id):
+    # ==========================================================
+    # [F-008] FIXED: MISSING RATE LIMITING ON FLAG SUBMISSION
+    # BEFORE (Vulnerable):
+    # There was no limit on flag attempts, so a player could script
+    # unlimited guesses (brute-forcing flags) or flood the endpoint
+    # with simultaneous requests.
+    #
+    # AFTER (Fixed):
+    # Each (user, challenge) pair is limited to 10 submissions per
+    # 60 seconds through rate_limit_exceeded("flag", ...). When the
+    # limit is reached the request is rejected with HTTP 429
+    # (Too Many Requests) before the flag is checked.
+    # ==========================================================
+    if rate_limit_exceeded("flag",(session["user_id"],challenge_id)):
+        abort(429)
+
     conn=db()
 
     # ==========================================================

@@ -66,6 +66,22 @@ CREATE TABLE IF NOT EXISTS submissions(id INTEGER PRIMARY KEY, user_id INTEGER, 
  challenge_id INTEGER, submitted_flag TEXT, is_correct INTEGER, submitted_at TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS solves(id INTEGER PRIMARY KEY, team_id INTEGER, challenge_id INTEGER,
  points_awarded INTEGER, solved_at TEXT DEFAULT CURRENT_TIMESTAMP);
+-- ==========================================================
+-- [F-007] FIXED: DUPLICATE SCORING / RACE CONDITION (schema)
+-- BEFORE (Vulnerable):
+-- The solves table had no uniqueness rule, so the same team could
+-- get several rows (and points) for the same challenge, for example
+-- by sending many correct flag submissions at the same time.
+--
+-- AFTER (Fixed):
+-- A UNIQUE index on (team_id, challenge_id) makes the database
+-- itself guarantee "one solve per team per challenge", so even
+-- simultaneous requests cannot both insert a row. Legacy duplicate
+-- rows are deleted first (keeping the earliest one) so that the
+-- index can be created.
+-- ==========================================================
+DELETE FROM solves WHERE id NOT IN (SELECT MIN(id) FROM solves GROUP BY team_id, challenge_id);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_solves_team_challenge ON solves(team_id, challenge_id);
 CREATE TABLE IF NOT EXISTS announcements(id INTEGER PRIMARY KEY, author_id INTEGER, title TEXT, body TEXT);
 """
 
@@ -398,9 +414,27 @@ def submit(challenge_id):
     conn.execute("INSERT INTO submissions(user_id,team_id,challenge_id,submitted_flag,is_correct) VALUES(?,?,?,?,?)",
                  (session["user_id"],team["id"],challenge_id,flag[:250],int(correct)))
     if correct:
-        conn.execute("INSERT INTO solves(team_id,challenge_id,points_awarded) VALUES(?,?,?)",
-                     (team["id"],challenge_id,c["points"]))
-        flash("Correct flag! Points added.")
+        # ==========================================================
+        # [F-007] FIXED: DUPLICATE SCORING / RACE CONDITION IN FLAG SUBMISSION
+        # BEFORE (Vulnerable):
+        # conn.execute("INSERT INTO solves(team_id,challenge_id,points_awarded) VALUES(?,?,?)",
+        #              (team["id"],challenge_id,c["points"]))
+        # flash("Correct flag! Points added.")
+        # Every correct submission inserted a new row in solves, so
+        # sending the same correct flag many times at once (simultaneous
+        # requests) awarded the points to the team multiple times.
+        #
+        # AFTER (Fixed):
+        # The insert now uses INSERT OR IGNORE together with the UNIQUE
+        # index ux_solves_team_challenge (team_id, challenge_id) created
+        # in the SCHEMA. Only the first insert succeeds; any duplicate is
+        # ignored by the database itself. cur.rowcount tells us if a row
+        # was really inserted (1) or ignored (0), so the points are only
+        # announced once. No new imports were needed.
+        # ==========================================================
+        cur=conn.execute("INSERT OR IGNORE INTO solves(team_id,challenge_id,points_awarded) VALUES(?,?,?)",
+                         (team["id"],challenge_id,c["points"]))
+        flash("Correct flag! Points added." if cur.rowcount==1 else "Correct, but your team already solved this challenge.")
     else:
         flash("Incorrect flag.")
     conn.commit()
@@ -551,7 +585,7 @@ def search():
     # ==========================================================
     # [F-005] FIXED: SEARCH LEAKING UNPUBLISHED CHALLENGES
     # BEFORE (Vulnerable):
-    # "SELECT id,title,category,points FROM challenges WHERE title LIKE ? OR category LIKE ?"
+    # "SELECT id,title,category,points FROM challenges WHERE (title LIKE ? OR category LIKE ?)"
     # Search results included hidden challenges (titles, categories, points).
     #
     # AFTER (Fixed):

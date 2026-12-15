@@ -1,6 +1,8 @@
 import os, sqlite3
 from functools import wraps
-from flask import Flask, g, request, session, redirect, url_for, flash, jsonify, abort, send_file, render_template_string, current_app
+# [F-003] FIXED: send_file replaced by send_from_directory, and secure_filename imported (Path Traversal fix)
+from flask import Flask, g, request, session, redirect, url_for, flash, jsonify, abort, send_from_directory, render_template_string, current_app
+from werkzeug.utils import secure_filename
 from werkzeug.security import generate_password_hash, check_password_hash
 
 app = Flask(__name__)
@@ -310,9 +312,22 @@ def profile():
 @app.route("/challenge-file/<path:filename>")
 @login_required
 def challenge_file(filename):
-    path=os.path.join(app.config["UPLOAD_FOLDER"],filename)
-    if not os.path.exists(path): abort(404)
-    return send_file(path,as_attachment=True)
+    # ==========================================================
+    # [F-003] FIXED: PATH TRAVERSAL IN CHALLENGE FILE DOWNLOAD
+    # BEFORE (Vulnerable):
+    # path=os.path.join(app.config["UPLOAD_FOLDER"],filename)
+    # if not os.path.exists(path): abort(404)
+    # return send_file(path,as_attachment=True)
+    #
+    # AFTER (Fixed):
+    # The requested filename must exist in the challenges table,
+    # and the file is served with send_from_directory, which
+    # blocks any path that escapes the uploads folder
+    # (e.g. ../../etc/passwd).
+    # ==========================================================
+    if not db().execute("SELECT 1 FROM challenges WHERE file_name=?",(filename,)).fetchone():
+        abort(404)
+    return send_from_directory(app.config["UPLOAD_FOLDER"],filename,as_attachment=True)
 
 @app.route("/search")
 @login_required
@@ -352,7 +367,20 @@ def new_challenge():
         f=request.files.get("file")
         filename=None
         if f and f.filename:
-            filename=f.filename
+            # ==========================================================
+            # [F-003] FIXED: PATH TRAVERSAL IN FILE UPLOAD
+            # BEFORE (Vulnerable):
+            # filename=f.filename
+            # f.save(os.path.join(app.config["UPLOAD_FOLDER"],filename))
+            #
+            # AFTER (Fixed):
+            # secure_filename() strips directory components and dangerous
+            # characters, so the file can only be saved inside the
+            # uploads folder.
+            # ==========================================================
+            filename=secure_filename(f.filename)
+            if not filename:
+                abort(400)
             f.save(os.path.join(app.config["UPLOAD_FOLDER"],filename))
         db().execute("""INSERT INTO challenges(competition_id,title,category,description,points,flag_hash,hint,file_name,is_published)
           VALUES(1,?,?,?,?,?,?,?,1)""",

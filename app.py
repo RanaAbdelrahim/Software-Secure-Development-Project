@@ -3,6 +3,8 @@ from functools import wraps
 # [F-003] FIXED: send_file replaced by send_from_directory, and secure_filename imported (Path Traversal fix)
 from flask import Flask, g, request, session, redirect, url_for, flash, jsonify, abort, send_from_directory, render_template_string, current_app
 from werkzeug.utils import secure_filename
+# [F-004] FIXED: Markup imported (XSS fix) to mark the already-rendered and auto-escaped body as safe HTML
+from markupsafe import Markup
 from werkzeug.security import generate_password_hash, check_password_hash
 
 app = Flask(__name__)
@@ -27,8 +29,24 @@ table{width:100%;border-collapse:collapse}td,th{padding:10px;border-bottom:1px s
 </body></html>
 """
 
+# ==========================================================
+# [F-004] FIXED: XSS / TEMPLATE INJECTION (page helper)
+# BEFORE (Vulnerable):
+# def page(body, **kwargs):
+#     return render_template_string(LAYOUT, body=render_template_string(body, **kwargs))
+# Page bodies were built with string concatenation / f-strings
+# (e.g. "<h1>Team: "+t["name"]+"</h1>") and then rendered, so
+# user-controlled data was inserted as raw HTML/Jinja code
+# without any escaping.
+#
+# AFTER (Fixed):
+# Every route now passes its data to the template as variables
+# ({{ var }}), so Jinja2 auto-escaping neutralizes any HTML/JS.
+# The already-rendered (escaped) body is wrapped in Markup() so
+# it is not escaped a second time by the layout.
+# ==========================================================
 def page(body, **kwargs):
-    return render_template_string(LAYOUT, body=render_template_string(body, **kwargs))
+    return render_template_string(LAYOUT, body=Markup(render_template_string(body, **kwargs)))
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, username TEXT UNIQUE, email TEXT UNIQUE,
@@ -180,13 +198,29 @@ def logout():
 @login_required
 def dashboard():
     comps=db().execute("SELECT * FROM competitions ORDER BY id DESC").fetchall()
-    anns=db().execute("SELECT announcements.*,users.username author FROM announcements JOIN users ON users.id=announcements.author_id ORDER BY id DESC").fetchall()
-    body="<h1>CyberRange Operations Hub</h1><p>Welcome, "+str(session.get("user_id"))+"</p>"
-    for c in comps:
-        body+=f"<div class=card><h2>{c['name']}</h2><p>{c['description']}</p><a href=/competition/{c['id']}>Open competition</a> <a href=/leaderboard/{c['id']}>Leaderboard</a></div>"
-    for a in anns:
-        body+=f"<div class=card><h3>{a['title']}</h3><div>{a['body']}</div><small>By {a['author']}</small></div>"
-    return page(body)
+    anns=db().execute("SELECT announcements.*,users.username author FROM announcements JOIN users ON users.id=announcements.author_id ORDER BY announcements.id DESC").fetchall()
+    me=db().execute("SELECT username FROM users WHERE id=?",(session["user_id"],)).fetchone()
+
+    # ==========================================================
+    # [F-004] FIXED: XSS IN DASHBOARD
+    # BEFORE (Vulnerable):
+    # body="<h1>CyberRange Operations Hub</h1><p>Welcome, "+str(session.get("user_id"))+"</p>"
+    # for c in comps:
+    #     body+=f"<div class=card><h2>{c['name']}</h2><p>{c['description']}</p>..."
+    # for a in anns:
+    #     body+=f"<div class=card><h3>{a['title']}</h3><div>{a['body']}</div>..."
+    # return page(body)
+    #
+    # AFTER (Fixed):
+    # Data is passed to the template (comps, anns, me) and rendered
+    # with {{ }}, so Jinja2 auto-escaping blocks injected scripts
+    # (e.g. in an announcement title/body).
+    # ==========================================================
+    return page("""<h1>CyberRange Operations Hub</h1><p>Welcome, {{me.username if me else ''}}</p>
+      {% for c in comps %}<div class=card><h2>{{c.name}}</h2><p>{{c.description}}</p>
+        <a href=/competition/{{c.id}}>Open competition</a> <a href=/leaderboard/{{c.id}}>Leaderboard</a></div>{% endfor %}
+      {% for a in anns %}<div class=card><h3>{{a.title}}</h3><div>{{a.body}}</div><small>By {{a.author}}</small></div>{% endfor %}""",
+      comps=comps, anns=anns, me=me)
 
 @app.route("/competition/<int:cid>")
 @login_required
@@ -194,18 +228,42 @@ def competition(cid):
     comp=db().execute("SELECT * FROM competitions WHERE id=?",(cid,)).fetchone()
     if not comp: abort(404)
     rows=db().execute("SELECT * FROM challenges WHERE competition_id=?",(cid,)).fetchall()
-    body=f"<h1>{comp['name']}</h1><p>{comp['description']}</p>"
-    for c in rows:
-        body+=f"<div class=card><h3>{c['title']}</h3><p>{c['category']} · {c['points']} points</p><p>{c['description']}</p><a href=/challenge/{c['id']}>Open challenge</a></div>"
-    return page(body)
+
+    # ==========================================================
+    # [F-004] FIXED: XSS IN COMPETITION PAGE
+    # BEFORE (Vulnerable):
+    # body=f"<h1>{comp['name']}</h1><p>{comp['description']}</p>"
+    # for c in rows:
+    #     body+=f"<div class=card><h3>{c['title']}</h3>..."
+    # return page(body)
+    #
+    # AFTER (Fixed):
+    # Data is passed as template variables and rendered with {{ }}
+    # (auto-escaped) instead of being concatenated into HTML.
+    # ==========================================================
+    return page("""<h1>{{comp.name}}</h1><p>{{comp.description}}</p>
+      {% for c in rows %}<div class=card><h3>{{c.title}}</h3><p>{{c.category}} · {{c.points}} points</p><p>{{c.description}}</p>
+        <a href=/challenge/{{c.id}}>Open challenge</a></div>{% endfor %}""", comp=comp, rows=rows)
 
 @app.route("/challenge/<int:challenge_id>")
 @login_required
 def challenge(challenge_id):
     c=db().execute("SELECT * FROM challenges WHERE id=?",(challenge_id,)).fetchone()
     if not c: abort(404)
+
+    # ==========================================================
+    # [F-004] FIXED: STORED XSS IN CHALLENGE DESCRIPTION
+    # BEFORE (Vulnerable):
+    # <div class=card>{{c.description|safe}}</div>
+    # The |safe filter disabled escaping, so an author could store a
+    # <script> in the description and run it in every player's browser.
+    #
+    # AFTER (Fixed):
+    # The |safe filter was removed, so the description is
+    # auto-escaped by Jinja2.
+    # ==========================================================
     return page("""<h1>{{c.title}}</h1><p>{{c.category}} · {{c.points}} points</p>
-      <div class=card>{{c.description|safe}}</div>
+      <div class=card>{{c.description}}</div>
       <details><summary>Hint</summary><p>{{c.hint}}</p></details>
       {% if c.file_name %}<a href="/challenge-file/{{c.file_name}}">Download challenge file</a>{% endif %}
       <form method=post action="/submit/{{c.id}}"><label>Flag</label><input name=flag><button>Submit flag</button></form>""", c=c)
@@ -238,8 +296,18 @@ def submit(challenge_id):
 def leaderboard(cid):
     rows=db().execute("""SELECT t.name,COALESCE(SUM(s.points_awarded),0) score FROM teams t
       LEFT JOIN solves s ON s.team_id=t.id GROUP BY t.id ORDER BY score DESC""").fetchall()
-    return page("<h1>Leaderboard</h1><table><tr><th>Team</th><th>Score</th></tr>"+
-                "".join(f"<tr><td>{r['name']}</td><td>{r['score']}</td></tr>" for r in rows)+"</table>")
+
+    # ==========================================================
+    # [F-004] FIXED: XSS IN LEADERBOARD
+    # BEFORE (Vulnerable):
+    # "".join(f"<tr><td>{r['name']}</td><td>{r['score']}</td></tr>" for r in rows)
+    # concatenated into the HTML string (team names unescaped).
+    #
+    # AFTER (Fixed):
+    # Team names are rendered via {{ r.name }} (auto-escaped).
+    # ==========================================================
+    return page("""<h1>Leaderboard</h1><table><tr><th>Team</th><th>Score</th></tr>
+      {% for r in rows %}<tr><td>{{r.name}}</td><td>{{r.score}}</td></tr>{% endfor %}</table>""", rows=rows)
 
 @app.route("/team/<int:team_id>")
 @login_required
@@ -247,7 +315,20 @@ def team_detail(team_id):
     t=db().execute("SELECT * FROM teams WHERE id=?",(team_id,)).fetchone()
     if not t: abort(404)
     members=db().execute("SELECT users.username,members.member_role FROM members JOIN users ON users.id=members.user_id WHERE members.team_id=?",(team_id,)).fetchall()
-    return page("<h1>Team: "+t["name"]+"</h1><ul>"+"".join(f"<li>{m['username']} — {m['member_role']}</li>" for m in members)+"</ul><a href=/api/team/"+str(team_id)+"/activity>Activity API</a>")
+
+    # ==========================================================
+    # [F-004] FIXED: XSS / TEMPLATE INJECTION IN TEAM PAGE
+    # BEFORE (Vulnerable):
+    # page("<h1>Team: "+t["name"]+"</h1><ul>"+"".join(f"<li>{m['username']} — {m['member_role']}</li>" ...
+    # The team name and usernames were concatenated directly into
+    # the template string.
+    #
+    # AFTER (Fixed):
+    # t and members are passed as variables and rendered with
+    # {{ }} (auto-escaped).
+    # ==========================================================
+    return page("""<h1>Team: {{t.name}}</h1><ul>{% for m in members %}<li>{{m.username}} — {{m.member_role}}</li>{% endfor %}</ul>
+      <a href=/api/team/{{t.id}}/activity>Activity API</a>""", t=t, members=members)
 
 @app.route("/team/join",methods=["POST"])
 @login_required
@@ -350,15 +431,36 @@ def search():
         (like, like)
     ).fetchall()
 
-    return page("<h1>Search</h1><form><input name=q value='"+q+"'><button>Search</button></form><ul>"+
-                "".join(f"<li><a href=/challenge/{r['id']}>{r['title']}</a></li>" for r in rows)+"</ul>")
+    # ==========================================================
+    # [F-004] FIXED: REFLECTED XSS IN SEARCH
+    # BEFORE (Vulnerable):
+    # page("<h1>Search</h1><form><input name=q value='"+q+"'>...")
+    # The query was concatenated into the page, so an attacker could
+    # break out of the attribute and inject script via /search?q=...
+    #
+    # AFTER (Fixed):
+    # q and rows are passed as template variables and rendered with
+    # {{ q }} / {{ r.title }} (auto-escaped).
+    # ==========================================================
+    return page("""<h1>Search</h1><form><input name=q value="{{q}}"><button>Search</button></form>
+      <ul>{% for r in rows %}<li><a href=/challenge/{{r.id}}>{{r.title}}</a></li>{% endfor %}</ul>""", q=q, rows=rows)
 
 @app.route("/manage")
 @role_required("admin","author")
 def manage():
     rows=db().execute("SELECT * FROM challenges").fetchall()
-    return page("<h1>Challenge Management</h1><a href=/manage/new>New challenge</a><ul>"+
-                "".join(f"<li>{r['title']} · {r['points']} points</li>" for r in rows)+"</ul>")
+
+    # ==========================================================
+    # [F-004] FIXED: XSS IN MANAGE PAGE
+    # BEFORE (Vulnerable):
+    # "".join(f"<li>{r['title']} · {r['points']} points</li>" for r in rows)
+    # concatenated challenge titles into the HTML string.
+    #
+    # AFTER (Fixed):
+    # Titles are rendered via {{ r.title }} (auto-escaped).
+    # ==========================================================
+    return page("""<h1>Challenge Management</h1><a href=/manage/new>New challenge</a>
+      <ul>{% for r in rows %}<li>{{r.title}} · {{r.points}} points</li>{% endfor %}</ul>""", rows=rows)
 
 @app.route("/manage/new",methods=["GET","POST"])
 @role_required("admin","author")

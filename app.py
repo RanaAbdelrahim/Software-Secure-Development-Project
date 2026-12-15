@@ -1,4 +1,7 @@
-import os, sqlite3
+# [F-006] FIXED: hmac and secrets imported (CSRF fix) -
+# secrets generates the random CSRF token, and hmac.compare_digest
+# compares tokens in constant time.
+import hmac, os, secrets, sqlite3
 from functools import wraps
 # [F-003] FIXED: send_file replaced by send_from_directory, and secure_filename imported (Path Traversal fix)
 from flask import Flask, g, request, session, redirect, url_for, flash, jsonify, abort, send_from_directory, render_template_string, current_app
@@ -159,6 +162,48 @@ def visible_challenge(challenge_id):
 def initialize():
     setup()
 
+# ==========================================================
+# [F-006] FIXED: CROSS-SITE REQUEST FORGERY (CSRF) - token helpers
+# A random per-session CSRF token is generated with
+# secrets.token_urlsafe() and stored in the session
+# (get_csrf_token). csrf_field() returns a hidden <input> that
+# carries this token, and both helpers are registered as Jinja
+# globals so every form can include {{ csrf_field() }}.
+# New imports: hmac and secrets.
+# ==========================================================
+def get_csrf_token():
+    if "csrf_token" not in session:
+        session["csrf_token"]=secrets.token_urlsafe(32)
+    return session["csrf_token"]
+
+def csrf_field():
+    return Markup('<input type="hidden" name="csrf_token" value="%s">' % get_csrf_token())
+
+app.jinja_env.globals["csrf_token"]=get_csrf_token
+app.jinja_env.globals["csrf_field"]=csrf_field
+
+# ==========================================================
+# [F-006] FIXED: CSRF VALIDATION ON ALL STATE-CHANGING REQUESTS
+# BEFORE (Vulnerable):
+# No check existed, so any cross-site POST was accepted.
+#
+# AFTER (Fixed):
+# This global before_request hook runs for every POST / PUT /
+# PATCH / DELETE request. The token sent in the form field
+# (csrf_token) or in the X-CSRF-Token header must match the one
+# stored in the session. The comparison uses hmac.compare_digest
+# (constant time). A missing or wrong token aborts with 400.
+# Because the check is global, it also protects routes that have
+# no HTML form of their own (/team/join, /manage/announcement).
+# ==========================================================
+@app.before_request
+def csrf_protect():
+    if request.method in ("POST","PUT","PATCH","DELETE"):
+        sent=request.form.get("csrf_token") or request.headers.get("X-CSRF-Token","")
+        expected=session.get("csrf_token","")
+        if not expected or not sent or not hmac.compare_digest(sent,expected):
+            abort(400,"Missing or invalid CSRF token.")
+
 @app.route("/")
 def index():
     return redirect("/dashboard" if session.get("user_id") else "/login")
@@ -181,7 +226,9 @@ def register():
         except Exception:
             flash("Registration failed.")
             return redirect("/register")
-    return page("""<h1>Create player account</h1><form method=post>
+    # [F-006] FIXED: CSRF token added to the registration form
+    # ({{ csrf_field() }}) so the POST passes csrf_protect().
+    return page("""<h1>Create player account</h1><form method=post>{{ csrf_field() }}
       Username<input name=username><Email><input name=email><label>Password</label><input name=password type=password>
       <button>Create account</button></form>""")
 
@@ -212,7 +259,9 @@ def login():
             return redirect("/dashboard")
         flash("Invalid credentials.")
 
-    return page("""<h1>Sign in to CyberRange</h1><form method=post>
+    # [F-006] FIXED: CSRF token added to the login form
+    # ({{ csrf_field() }}) so the POST passes csrf_protect().
+    return page("""<h1>Sign in to CyberRange</h1><form method=post>{{ csrf_field() }}
       <label>Username or email</label><input name=identity>
       <label>Password</label><input name=password type=password><button>Sign in</button></form>
       <p>Demo: admin / AdminPass!2026 · maya / MayaPass!2026 · omar / OmarPass!2026 · sara / SaraPass!2026</p>
@@ -312,12 +361,17 @@ def challenge(challenge_id):
     # The |safe filter was removed, so the description is
     # auto-escaped by Jinja2.
     # ==========================================================
+    # [F-006] FIXED: CSRF token added to the flag submission form
+    # ({{ csrf_field() }}) so a malicious site cannot submit flags
+    # on behalf of a logged-in player.
     return page("""<h1>{{c.title}}</h1><p>{{c.category}} · {{c.points}} points</p>
       <div class=card>{{c.description}}</div>
       <details><summary>Hint</summary><p>{{c.hint}}</p></details>
       {% if c.file_name %}<a href="/challenge-file/{{c.file_name}}">Download challenge file</a>{% endif %}
-      <form method=post action="/submit/{{c.id}}"><label>Flag</label><input name=flag><button>Submit flag</button></form>""", c=c)
+      <form method=post action="/submit/{{c.id}}">{{ csrf_field() }}<label>Flag</label><input name=flag><button>Submit flag</button></form>""", c=c)
 
+# [F-006] FIXED: this POST route is now protected by the global
+# csrf_protect() hook (the form in /challenge/<id> sends the token).
 @app.route("/submit/<int:challenge_id>", methods=["POST"])
 @login_required
 def submit(challenge_id):
@@ -391,6 +445,9 @@ def team_detail(team_id):
     return page("""<h1>Team: {{t.name}}</h1><ul>{% for m in members %}<li>{{m.username}} — {{m.member_role}}</li>{% endfor %}</ul>
       <a href=/api/team/{{t.id}}/activity>Activity API</a>""", t=t, members=members)
 
+# [F-006] FIXED: this POST route (join team) is now protected by the
+# global csrf_protect() hook, so a malicious site can no longer force
+# a logged-in user to join a team.
 @app.route("/team/join",methods=["POST"])
 @login_required
 def join_team():
@@ -448,7 +505,10 @@ def profile():
     # an editable input field.
     # This prevents users from attempting to change their role
     # through the profile form.
-    return page("""<h1>Profile</h1><form method=post><label>Email</label><input name=email value="{{u.email}}">
+    # [F-006] FIXED: CSRF token added to the profile form
+    # ({{ csrf_field() }}) so a malicious site cannot change the
+    # user's email through a forged request.
+    return page("""<h1>Profile</h1><form method=post>{{ csrf_field() }}<label>Email</label><input name=email value="{{u.email}}">
       <p class=muted>Role: {{u.role}}</p><button>Save</button></form>""",u=u)
 
 @app.route("/challenge-file/<path:filename>")
@@ -563,12 +623,18 @@ def new_challenge():
            request.form.get("hint"),filename))
         db().commit()
         return redirect("/manage")
-    return page("""<h1>New challenge</h1><form method=post enctype=multipart/form-data>
+    # [F-006] FIXED: CSRF token added to the new challenge form
+    # ({{ csrf_field() }}) so a malicious site cannot create
+    # challenges / upload files through an admin or author's session.
+    return page("""<h1>New challenge</h1><form method=post enctype=multipart/form-data>{{ csrf_field() }}
       <label>Title</label><input name=title><label>Category</label><input name=category>
       <label>Description</label><textarea name=description></textarea><label>Points</label><input name=points type=number>
       <label>Flag</label><input name=flag><label>Hint</label><textarea name=hint></textarea>
       <label>Challenge file</label><input name=file type=file><button>Create</button></form>""")
 
+# [F-006] FIXED: this POST route (announcements) is now protected by
+# the global csrf_protect() hook, so a malicious site can no longer
+# post announcements through an admin or author's session.
 @app.route("/manage/announcement",methods=["POST"])
 @role_required("admin","author")
 def announcement():
